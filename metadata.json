@@ -1,0 +1,7 @@
+{
+  "name": "Math Attack Game",
+  "description": "Um jogo educativo de matemática rápido e dinâmico onde você derrota inimigos resolvendo contas. Suporta desenho na tela e teclado.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}
