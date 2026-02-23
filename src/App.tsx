@@ -5,9 +5,9 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Volume2, VolumeX, Settings, Play, Users, Trophy, ChevronLeft, Globe, Zap } from 'lucide-react';
-import { Scene, GameSettings, Character, Difficulty, Enemy, Projectile } from './types';
-import { CHARACTERS } from './constants';
+import { Volume2, VolumeX, Settings, Play, Users, Trophy, ChevronLeft, Globe, Zap, RotateCcw } from 'lucide-react';
+import { Scene, GameSettings, Character, Difficulty, Enemy, Projectile, AchievementState } from './types';
+import { CHARACTERS, ACHIEVEMENTS } from './constants';
 import { TRANSLATIONS } from './translations';
 import { generateProblem } from './services/mathService';
 import { recognizeHandwriting } from './services/geminiService';
@@ -15,9 +15,9 @@ import { recognizeHandwriting } from './services/geminiService';
 // --- Audio Service Mock (to be expanded) ---
 class AudioService {
   private static instance: AudioService;
-  private audioContext: AudioContext | null = null;
   private bgm: HTMLAudioElement | null = null;
   private volume: number = 0.5;
+  private muted: boolean = false;
 
   static getInstance() {
     if (!AudioService.instance) AudioService.instance = new AudioService();
@@ -25,35 +25,46 @@ class AudioService {
   }
 
   init() {
-    if (this.audioContext) return;
-    this.audioContext = new AudioContext();
+    // No-op for now, HTML5 Audio doesn't strictly need AudioContext for simple playback
   }
 
-  playBGM(src: string, fadeTime: number = 2000) {
+  playBGM(src: string, fadeTime: number = 1000) {
+    if (!src) return;
     const absoluteSrc = new URL(src, window.location.origin).href;
-    if (this.bgm && this.bgm.src === absoluteSrc) return;
     
-    if (this.bgm) {
-      this.fadeOutAndStop(this.bgm, fadeTime);
+    if (this.bgm && this.bgm.src === absoluteSrc && !this.bgm.paused) {
+      return;
     }
-    this.bgm = new Audio(src);
-    this.bgm.loop = true;
-    this.bgm.volume = 0;
-    this.bgm.play().catch(e => console.log("Audio play blocked", e));
-    this.fadeIn(this.bgm, fadeTime);
+
+    if (this.bgm) {
+      const oldBgm = this.bgm;
+      this.fadeOut(oldBgm, fadeTime);
+    }
+
+    const newBgm = new Audio(src);
+    newBgm.loop = true;
+    newBgm.volume = 0;
+    newBgm.muted = this.muted;
+    this.bgm = newBgm;
+
+    newBgm.play()
+      .then(() => this.fadeIn(newBgm, fadeTime))
+      .catch(e => console.warn("BGM Play failed:", e));
   }
 
-  stopBGM(fadeTime: number = 2000) {
+  stopBGM(fadeTime: number = 1000) {
     if (this.bgm) {
-      this.fadeOutAndStop(this.bgm, fadeTime);
+      this.fadeOut(this.bgm, fadeTime);
       this.bgm = null;
     }
   }
 
   private fadeIn(audio: HTMLAudioElement, duration: number) {
-    let start = performance.now();
-    const targetVolume = Math.max(0, Math.min(this.volume, 1));
+    const start = performance.now();
+    const targetVolume = this.volume;
+    
     const animate = (time: number) => {
+      if (this.bgm !== audio) return;
       const progress = Math.max(0, Math.min((time - start) / duration, 1));
       audio.volume = Math.max(0, Math.min(progress * targetVolume, 1));
       if (progress < 1) requestAnimationFrame(animate);
@@ -61,9 +72,10 @@ class AudioService {
     requestAnimationFrame(animate);
   }
 
-  private fadeOutAndStop(audio: HTMLAudioElement, duration: number) {
-    let start = performance.now();
-    const initialVolume = Math.max(0, Math.min(audio.volume, 1));
+  private fadeOut(audio: HTMLAudioElement, duration: number) {
+    const start = performance.now();
+    const initialVolume = audio.volume;
+    
     const animate = (time: number) => {
       const progress = Math.max(0, Math.min((time - start) / duration, 1));
       audio.volume = Math.max(0, Math.min(initialVolume * (1 - progress), 1));
@@ -71,6 +83,7 @@ class AudioService {
         requestAnimationFrame(animate);
       } else {
         audio.pause();
+        audio.src = "";
       }
     };
     requestAnimationFrame(animate);
@@ -78,15 +91,12 @@ class AudioService {
 
   setVolume(v: number) {
     this.volume = Math.max(0, Math.min(v, 1));
-    if (this.bgm) {
-      this.bgm.volume = this.volume;
-    }
+    if (this.bgm) this.bgm.volume = this.volume;
   }
 
   setMuted(muted: boolean) {
-    if (this.bgm) {
-      this.bgm.muted = muted;
-    }
+    this.muted = muted;
+    if (this.bgm) this.bgm.muted = muted;
   }
 }
 
@@ -102,13 +112,92 @@ export default function App() {
   const [selectedChar, setSelectedChar] = useState<Character>(CHARACTERS[0]);
   const [hasInteracted, setHasInteracted] = useState(false);
   const [score, setScore] = useState(0);
+  const [achievements, setAchievements] = useState<AchievementState>(() => {
+    const saved = localStorage.getItem('math_attack_achievements');
+    return saved ? JSON.parse(saved) : { unlockedIds: [], progress: {} };
+  });
+  const [notification, setNotification] = useState<string | null>(null);
 
   const audio = AudioService.getInstance();
 
   useEffect(() => {
+    localStorage.setItem('math_attack_achievements', JSON.stringify(achievements));
+  }, [achievements]);
+
+  const updateAchievementProgress = (id: string, amount: number = 1, isAbsolute: boolean = false) => {
+    setAchievements(prev => {
+      const currentProgress = prev.progress[id] || 0;
+      const newProgress = isAbsolute ? amount : currentProgress + amount;
+      const achievement = ACHIEVEMENTS.find(a => a.id === id);
+      
+      if (!achievement) return prev;
+      
+      const wasUnlocked = prev.unlockedIds.includes(id);
+      const isNowUnlocked = newProgress >= achievement.target;
+      
+      let newUnlockedIds = [...prev.unlockedIds];
+      if (isNowUnlocked && !wasUnlocked) {
+        newUnlockedIds.push(id);
+        const t = TRANSLATIONS[settings.language];
+        const achKey = `ach${id.charAt(0).toUpperCase() + id.slice(1)}`;
+        const achData = (t as any)[achKey] || { name: achievement.name };
+        setNotification(achData.name);
+        setTimeout(() => setNotification(null), 4000);
+        
+        // Check for meta-achievements
+        const totalUnlocked = newUnlockedIds.length;
+        if (totalUnlocked >= 5 && !newUnlockedIds.includes('conquista')) {
+          // This will be handled in the next state update or we can recurse
+          // For simplicity, let's just trigger it separately if needed
+        }
+      }
+
+      return {
+        unlockedIds: newUnlockedIds,
+        progress: { ...prev.progress, [id]: newProgress }
+      };
+    });
+  };
+
+  // Meta-achievements check
+  useEffect(() => {
+    const unlockedCount = achievements.unlockedIds.length;
+    if (unlockedCount >= 5 && !achievements.unlockedIds.includes('conquista')) {
+      updateAchievementProgress('conquista', 5, true);
+    }
+    if (unlockedCount >= 9 && !achievements.unlockedIds.includes('colecionador')) {
+      updateAchievementProgress('colecionador', 9, true);
+    }
+  }, [achievements.unlockedIds]);
+
+  // Settings-based achievements
+  useEffect(() => {
+    if (settings.graphics === 'arcade' && !achievements.unlockedIds.includes('future')) {
+      updateAchievementProgress('future', 1, true);
+    }
+    if (settings.difficulty === 'extreme' && settings.graphics === 'arcade' && settings.language === 'jp' && !achievements.unlockedIds.includes('yamauchi')) {
+      updateAchievementProgress('yamauchi', 1, true);
+    }
+  }, [settings]);
+
+  const resetAchievements = () => {
+    setAchievements({
+      unlockedIds: [],
+      progress: {}
+    });
+  };
+
+  // Rambo unlock achievement
+  useEffect(() => {
+    if (selectedChar.id === 'rambo' && !achievements.unlockedIds.includes('camera')) {
+      updateAchievementProgress('camera', 1, true);
+    }
+  }, [selectedChar]);
+
+  useEffect(() => {
     if (scene === 'splash') {
       if (hasInteracted) {
-        audio.playBGM('https://ashamed-yellow-kdsvhvxxld.edgeone.app/lucadialessandro-sweet-transition-153787.mp3', 1000);
+        audio.playBGM('https://media.vocaroo.com/mp3/14VJEYidujfL', 1000);
       }
       const timer = setTimeout(() => setScene('menu'), 6000);
       return () => clearTimeout(timer);
@@ -118,26 +207,56 @@ export default function App() {
   useEffect(() => {
     if (!hasInteracted) return;
 
-    if (scene === 'menu' || scene === 'selection' || scene === 'settings') {
+    if (scene === 'menu' || scene === 'selection' || scene === 'settings' || scene === 'achievements') {
       if (selectedChar.bgm) {
-        audio.playBGM(selectedChar.bgm, 1500);
+        if (selectedChar.id === 'maria') {
+          const isWintergatanUnlocked = achievements.unlockedIds.includes('wintergatan');
+          if (isWintergatanUnlocked) {
+            audio.playBGM(selectedChar.bgm, 1500);
+          } else {
+            audio.stopBGM(1500);
+          }
+        } else {
+          audio.playBGM(selectedChar.bgm, 1500);
+        }
       } else {
-        // If no character BGM, maybe keep splash or stop? 
-        // User said splash is ONLY for credits.
-        // For now, if no BGM, we stop.
         audio.stopBGM(1500);
       }
     } else if (scene === 'game') {
-      audio.stopBGM(1000);
+      if (settings.difficulty === 'extreme') {
+        const ramboBgm = CHARACTERS.find(c => c.id === 'rambo')?.bgm;
+        if (ramboBgm) {
+          audio.playBGM(ramboBgm, 1000);
+        } else {
+          audio.stopBGM(1000);
+        }
+      } else {
+        // Easy mode: Play character BGM
+        if (selectedChar.bgm) {
+          if (selectedChar.id === 'maria') {
+            const isWintergatanUnlocked = achievements.unlockedIds.includes('wintergatan');
+            if (isWintergatanUnlocked) {
+              audio.playBGM(selectedChar.bgm, 1000);
+            } else {
+              audio.stopBGM(1000);
+            }
+          } else {
+            audio.playBGM(selectedChar.bgm, 1000);
+          }
+        } else {
+          audio.stopBGM(1000);
+        }
+      }
     }
-  }, [scene, selectedChar, hasInteracted]);
+  }, [scene, selectedChar, hasInteracted, settings.difficulty, achievements.unlockedIds]);
 
   const handleFirstInteraction = () => {
     if (!hasInteracted) {
       audio.init();
       setHasInteracted(true);
+      // Play splash music immediately if still in splash
       if (scene === 'splash') {
-        audio.playBGM('https://ashamed-yellow-kdsvhvxxld.edgeone.app/lucadialessandro-sweet-transition-153787.mp3', 1000);
+        audio.playBGM('https://media.vocaroo.com/mp3/14VJEYidujfL', 500);
       }
     }
   };
@@ -153,6 +272,7 @@ export default function App() {
     <div 
       className={`relative w-full h-screen bg-gradient-to-br ${selectedChar.gradient} overflow-hidden ${settings.graphics === 'arcade' ? 'arcade-mode' : ''}`}
       onClick={handleFirstInteraction}
+      onTouchStart={handleFirstInteraction}
     >
       <AnimatePresence mode="wait">
         {scene === 'splash' && <SplashScreen t={t} hasInteracted={hasInteracted} />}
@@ -180,6 +300,14 @@ export default function App() {
             settings={settings}
             onUpdate={setSettings}
             onBack={() => setScene('menu')} 
+            onResetAchievements={resetAchievements}
+            t={t}
+          />
+        )}
+        {scene === 'achievements' && (
+          <AchievementsMenu 
+            achievements={achievements}
+            onBack={() => setScene('menu')}
             t={t}
           />
         )}
@@ -190,8 +318,15 @@ export default function App() {
             onGameOver={(finalScore) => {
               setScore(finalScore);
               setScene('gameover');
+              if (selectedChar.id === 'maria') {
+                updateAchievementProgress('wintergatan', finalScore, true);
+              }
+              if (finalScore >= 999999) {
+                updateAchievementProgress('adm', 999999, true);
+              }
             }} 
             t={t}
+            onAchievementProgress={updateAchievementProgress}
           />
         )}
         {scene === 'gameover' && (
@@ -203,6 +338,7 @@ export default function App() {
           />
         )}
       </AnimatePresence>
+      <AchievementNotification name={notification} />
     </div>
   );
 }
@@ -276,6 +412,7 @@ function MainMenu({ onNavigate, selectedChar, t }: { onNavigate: (s: Scene) => v
         
         <MenuButton icon={<Play size={24} />} label={t.play} onClick={() => onNavigate('game')} primary />
         <MenuButton icon={<Users size={24} />} label={t.characters} onClick={() => onNavigate('selection')} />
+        <MenuButton icon={<Trophy size={24} />} label={t.achievements} onClick={() => onNavigate('achievements')} />
         <MenuButton icon={<Settings size={24} />} label={t.settings} onClick={() => onNavigate('settings')} />
       </div>
     </motion.div>
@@ -297,6 +434,88 @@ function MenuButton({ icon, label, onClick, primary = false }: { icon: React.Rea
         {icon}
       </div>
     </motion.button>
+  );
+}
+
+function AchievementsMenu({ achievements, onBack, t }: { achievements: AchievementState, onBack: () => void, t: any }) {
+  return (
+    <motion.div 
+      initial={{ opacity: 0, y: 20 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: -20 }}
+      className="absolute inset-0 bg-black/40 backdrop-blur-md p-12 flex flex-col overflow-y-auto"
+    >
+      <div className="flex items-center gap-4 mb-12">
+        <button onClick={onBack} className="p-4 hover:bg-white/10 rounded-full transition-all cursor-pointer z-50">
+          <ChevronLeft size={32} />
+        </button>
+        <h1 className="text-5xl font-black tracking-tighter italic">{t.achievements}</h1>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        {ACHIEVEMENTS.map((ach) => {
+          const isUnlocked = achievements.unlockedIds.includes(ach.id);
+          const progress = achievements.progress[ach.id] || 0;
+          const percent = Math.min(100, (progress / ach.target) * 100);
+          const achKey = `ach${ach.id.charAt(0).toUpperCase() + ach.id.slice(1)}`;
+          const achData = (t as any)[achKey] || { name: ach.name, desc: ach.description };
+
+          return (
+            <div 
+              key={ach.id}
+              className={`p-6 rounded-3xl border-2 transition-all ${
+                isUnlocked ? 'bg-white/10 border-white' : 'bg-white/5 border-white/5 opacity-60'
+              }`}
+            >
+              <div className="flex items-center justify-between mb-4">
+                <Trophy size={24} className={isUnlocked ? 'text-yellow-400' : 'text-white/20'} />
+                <span className="font-mono text-[10px] text-white/40 uppercase tracking-widest">
+                  {t.achievementsProgress}: {progress}/{ach.target}
+                </span>
+              </div>
+              
+      <h3 className="text-xl font-bold mb-2">
+        {achData.name}
+      </h3>
+      <p className="text-sm text-white/40 mb-6 h-12 overflow-hidden">
+        {ach.isHidden && !isUnlocked ? '???' : achData.desc}
+      </p>
+
+              <div className="w-full h-1.5 bg-white/5 rounded-full overflow-hidden">
+                <motion.div 
+                  initial={{ width: 0 }}
+                  animate={{ width: `${percent}%` }}
+                  className={`h-full ${isUnlocked ? 'bg-yellow-400' : 'bg-white/20'}`}
+                />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </motion.div>
+  );
+}
+
+function AchievementNotification({ name }: { name: string | null }) {
+  return (
+    <AnimatePresence>
+      {name && (
+        <motion.div
+          initial={{ y: -100, opacity: 0 }}
+          animate={{ y: 20, opacity: 1 }}
+          exit={{ y: -100, opacity: 0 }}
+          className="fixed top-0 left-1/2 -translate-x-1/2 z-[9999] bg-white text-black px-6 py-4 rounded-2xl shadow-2xl flex items-center gap-4 border-2 border-yellow-400"
+        >
+          <div className="bg-yellow-400 p-2 rounded-lg">
+            <Trophy size={20} />
+          </div>
+          <div>
+            <p className="text-[10px] font-mono uppercase tracking-widest opacity-50">Conquista Desbloqueada!</p>
+            <p className="font-bold text-lg">{name}</p>
+          </div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }
 
@@ -347,144 +566,159 @@ function CharacterSelection({ onBack, onSelect, selectedId, t, settings }: { onB
   );
 }
 
-function SettingsMenu({ settings, onUpdate, onBack, t }: { settings: GameSettings, onUpdate: (s: GameSettings) => void, onBack: () => void, t: any }) {
+function SettingsMenu({ settings, onUpdate, onBack, onResetAchievements, t }: { settings: GameSettings, onUpdate: (s: GameSettings) => void, onBack: () => void, onResetAchievements: () => void, t: any }) {
   return (
     <motion.div 
-      initial={{ opacity: 0, scale: 0.95 }}
-      animate={{ opacity: 1, scale: 1 }}
-      exit={{ opacity: 0, scale: 0.95 }}
-      className="absolute inset-0 bg-black/60 backdrop-blur-md p-4 sm:p-8 overflow-y-auto flex items-center justify-center"
+      initial={{ opacity: 0, y: 20 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: -20 }}
+      className="absolute inset-0 bg-black/40 backdrop-blur-md p-12 flex flex-col items-center overflow-y-auto"
     >
-      <div className="w-full max-w-xl glass-panel p-6 sm:p-10 my-8">
-        <div className="flex items-center gap-4 mb-6">
-          <button onClick={onBack} className="p-2 hover:bg-white/10 rounded-full transition-all cursor-pointer z-50">
-            <ChevronLeft size={24} />
+      <div className="w-full max-w-6xl">
+        <div className="flex items-center gap-4 mb-12">
+          <button onClick={onBack} className="p-4 hover:bg-white/10 rounded-full transition-all cursor-pointer z-50">
+            <ChevronLeft size={32} />
           </button>
-          <h1 className="text-2xl sm:text-3xl font-black tracking-tighter italic">{t.settings}</h1>
+          <h1 className="text-5xl font-black tracking-tighter italic">{t.settings}</h1>
         </div>
 
-        <div className="space-y-6">
-          {/* Language */}
-          <section>
-            <label className="flex items-center gap-2 text-white/40 font-mono text-xs uppercase tracking-widest mb-3">
-              <Globe size={14} /> {t.language}
-            </label>
-            <div className="flex flex-wrap gap-3">
-              {(['pt', 'en', 'jp'] as const).map((lang) => (
-                <button
-                  key={lang}
-                  onClick={() => onUpdate({ ...settings, language: lang })}
-                  className={`px-5 py-2 rounded-xl font-bold transition-all cursor-pointer text-sm ${
-                    settings.language === lang ? 'bg-white text-black' : 'bg-white/5 hover:bg-white/10'
-                  }`}
-                >
-                  {lang === 'pt' ? '🇧🇷 PT' : lang === 'en' ? '🇺🇸 EN' : '🇯🇵 JP'}
-                </button>
-              ))}
-            </div>
-          </section>
-
-          {/* Audio */}
-          <section>
-            <label className="flex items-center gap-2 text-white/40 font-mono text-xs uppercase tracking-widest mb-3">
-              <Volume2 size={14} /> {t.audio}
-            </label>
-            <div className="flex items-center gap-6">
-              <button 
-                onClick={() => onUpdate({ ...settings, isMuted: !settings.isMuted })}
-                className="p-3 bg-white/5 hover:bg-white/10 rounded-xl transition-all cursor-pointer"
-              >
-                {settings.isMuted ? <VolumeX size={20} /> : <Volume2 size={20} />}
-              </button>
-              <input 
-                type="range" 
-                min="0" 
-                max="1" 
-                step="0.1" 
-                value={settings.volume}
-                onChange={(e) => onUpdate({ ...settings, volume: parseFloat(e.target.value) })}
-                className="flex-1 accent-white h-1 bg-white/10 rounded-lg appearance-none cursor-pointer"
-              />
-            </div>
-          </section>
-
-          {/* Graphics */}
-          <section>
-            <label className="flex items-center gap-2 text-white/40 font-mono text-xs uppercase tracking-widest mb-3">
-              <Trophy size={14} /> {t.graphics}
-            </label>
-            <div className="flex gap-3">
-              {(['normal', 'arcade'] as const).map((mode) => (
-                <button
-                  key={mode}
-                  onClick={() => onUpdate({ ...settings, graphics: mode })}
-                  className={`flex-1 py-3 rounded-xl font-bold transition-all cursor-pointer text-sm ${
-                    settings.graphics === mode ? 'bg-white text-black' : 'bg-white/5 hover:bg-white/10'
-                  }`}
-                >
-                  {mode === 'normal' ? t.graphicsNormal : t.graphicsArcade}
-                </button>
-              ))}
-            </div>
-          </section>
-
-          {/* Difficulty */}
-          <section>
-            <label className="flex items-center gap-2 text-white/40 font-mono text-xs uppercase tracking-widest mb-3">
-              <Zap size={14} /> {t.difficulty}
-            </label>
-            <div className="flex gap-3">
-              {(['easy', 'extreme'] as const).map((diff) => (
-                <button
-                  key={diff}
-                  onClick={() => onUpdate({ ...settings, difficulty: diff })}
-                  className={`flex-1 p-4 rounded-xl border-2 transition-all cursor-pointer ${
-                    settings.difficulty === diff 
-                      ? 'border-white bg-white/10' 
-                      : 'border-white/5 bg-white/5 hover:bg-white/10'
-                  }`}
-                >
-                  <h3 className={`text-lg font-black italic ${diff === 'extreme' ? 'text-red-500' : 'text-emerald-500'}`}>
-                    {diff.toUpperCase()}
-                  </h3>
-                  <p className="text-white/40 text-xs mt-1">
-                    {diff === 'easy' ? t.easyDesc : t.extremeDesc}
-                  </p>
-                </button>
-              ))}
-            </div>
-          </section>
-
-          {/* Credits */}
-          <section className="pt-6 border-t border-white/10">
-            <div className="p-4 bg-white/5 rounded-xl text-center">
-              <p className="text-white/40 font-mono text-[10px] uppercase tracking-widest mb-1">{t.developedBy}</p>
-              <h3 className="text-xl font-bold italic">LUCAS H.S</h3>
-              
-              <div className="mt-4 pt-4 border-t border-white/5">
-                <p className="text-white/40 font-mono text-[10px] uppercase tracking-widest mb-2">{t.additionalCredits}</p>
-                <div className="space-y-2">
-                  {Array.from(new Set(CHARACTERS.filter(c => c.bgmAuthor).map(c => c.bgmAuthor))).map((author, i) => (
-                    <p key={i} className="text-[10px] text-white/30 leading-tight">
-                      {author}
-                    </p>
-                  ))}
-                </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-12 mb-12">
+          <div className="space-y-12">
+            {/* Language */}
+            <section>
+              <label className="flex items-center gap-2 text-white/40 font-mono text-xs uppercase tracking-widest mb-4">
+                <Globe size={18} /> {t.language}
+              </label>
+              <div className="flex flex-wrap gap-4">
+                {(['pt', 'en', 'jp'] as const).map((lang) => (
+                  <button
+                    key={lang}
+                    onClick={() => onUpdate({ ...settings, language: lang })}
+                    className={`px-8 py-4 rounded-2xl font-bold transition-all cursor-pointer text-lg ${
+                      settings.language === lang ? 'bg-white text-black' : 'bg-white/5 hover:bg-white/10'
+                    }`}
+                  >
+                    {lang === 'pt' ? '🇧🇷 PT' : lang === 'en' ? '🇺🇸 EN' : '🇯🇵 JP'}
+                  </button>
+                ))}
               </div>
+            </section>
 
-              <p className="text-white/20 text-[10px] mt-4 leading-relaxed">
-                Ano: 2026 — {t.rights}
-              </p>
-            </div>
-          </section>
+            {/* Audio */}
+            <section>
+              <label className="flex items-center gap-2 text-white/40 font-mono text-xs uppercase tracking-widest mb-4">
+                <Volume2 size={18} /> {t.audio}
+              </label>
+              <div className="flex items-center gap-8 bg-white/5 p-6 rounded-3xl">
+                <button 
+                  onClick={() => onUpdate({ ...settings, isMuted: !settings.isMuted })}
+                  className="p-4 bg-white/10 hover:bg-white/20 rounded-2xl transition-all cursor-pointer"
+                >
+                  {settings.isMuted ? <VolumeX size={28} /> : <Volume2 size={28} />}
+                </button>
+                <input 
+                  type="range" 
+                  min="0" 
+                  max="1" 
+                  step="0.1" 
+                  value={settings.volume}
+                  onChange={(e) => onUpdate({ ...settings, volume: parseFloat(e.target.value) })}
+                  className="flex-1 accent-white h-2 bg-white/10 rounded-lg appearance-none cursor-pointer"
+                />
+              </div>
+            </section>
+          </div>
+
+          <div className="space-y-12">
+            {/* Graphics */}
+            <section>
+              <label className="flex items-center gap-2 text-white/40 font-mono text-xs uppercase tracking-widest mb-4">
+                <Trophy size={18} /> {t.graphics}
+              </label>
+              <div className="flex gap-4">
+                {(['normal', 'arcade'] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    onClick={() => onUpdate({ ...settings, graphics: mode })}
+                    className={`flex-1 py-5 rounded-2xl font-bold transition-all cursor-pointer text-lg ${
+                      settings.graphics === mode ? 'bg-white text-black' : 'bg-white/5 hover:bg-white/10'
+                    }`}
+                  >
+                    {mode === 'normal' ? t.graphicsNormal : t.graphicsArcade}
+                  </button>
+                ))}
+              </div>
+            </section>
+
+            {/* Difficulty */}
+            <section>
+              <label className="flex items-center gap-2 text-white/40 font-mono text-xs uppercase tracking-widest mb-4">
+                <Zap size={18} /> {t.difficulty}
+              </label>
+              <div className="flex gap-4">
+                {(['easy', 'extreme'] as const).map((diff) => (
+                  <button
+                    key={diff}
+                    onClick={() => onUpdate({ ...settings, difficulty: diff })}
+                    className={`flex-1 p-6 rounded-3xl border-2 transition-all cursor-pointer ${
+                      settings.difficulty === diff 
+                        ? 'border-white bg-white/10' 
+                        : 'border-white/5 bg-white/5 hover:bg-white/10'
+                    }`}
+                  >
+                    <h3 className={`text-xl font-black italic ${diff === 'extreme' ? 'text-red-500' : 'text-emerald-500'}`}>
+                      {diff.toUpperCase()}
+                    </h3>
+                    <p className="text-white/40 text-sm mt-1">
+                      {diff === 'easy' ? t.easyDesc : t.extremeDesc}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            </section>
+          </div>
         </div>
+
+        {/* Reset Achievements Button - Full Width */}
+        <div className="mb-12">
+          <button
+            onClick={onResetAchievements}
+            className="w-full p-6 bg-red-500/10 hover:bg-red-500/20 text-red-500 rounded-3xl transition-all cursor-pointer flex items-center justify-center border-2 border-red-500/20 gap-3 group"
+          >
+            <RotateCcw size={24} className="group-hover:rotate-[-180deg] transition-transform duration-500" />
+            <span className="font-bold uppercase tracking-widest text-sm">Reset Achievements</span>
+          </button>
+        </div>
+
+        {/* Credits */}
+        <section className="pt-12 border-t border-white/10">
+          <div className="p-12 bg-white/5 rounded-[3rem] text-center">
+            <p className="text-white/40 font-mono text-xs uppercase tracking-widest mb-4">{t.developedBy}</p>
+            <h3 className="text-5xl font-black italic mb-12">LUCAS H.S</h3>
+            
+            <div className="pt-12 border-t border-white/5">
+              <p className="text-white/40 font-mono text-xs uppercase tracking-widest mb-6">{t.additionalCredits}</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {Array.from(new Set(CHARACTERS.filter(c => c.bgmAuthor).map(c => c.bgmAuthor))).map((author, i) => (
+                  <p key={i} className="text-xs text-white/30 leading-tight">
+                    {author}
+                  </p>
+                ))}
+              </div>
+            </div>
+
+            <p className="text-white/20 text-xs mt-12 leading-relaxed">
+              Ano: 2026 — {t.rights}
+            </p>
+          </div>
+        </section>
       </div>
     </motion.div>
   );
 }
 
 
-function GameView({ difficulty, character, onGameOver, t }: { difficulty: Difficulty, character: Character, onGameOver: (s: number) => void, t: any }) {
+function GameView({ difficulty, character, onGameOver, t, onAchievementProgress }: { difficulty: Difficulty, character: Character, onGameOver: (s: number) => void, t: any, onAchievementProgress: (id: string, amt?: number) => void }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const drawingCanvasRef = useRef<HTMLCanvasElement>(null);
   const [score, setScore] = useState(0);
@@ -603,7 +837,10 @@ function GameView({ difficulty, character, onGameOver, t }: { difficulty: Diffic
         case 'ph': abs.duration = 10 * 60; abs.cooldown = 20 * 60; break;
         case 'matheus': abs.duration = 30 * 60; abs.cooldown = 25 * 60; break;
         case 'salvador': abs.duration = 15 * 60; abs.cooldown = 30 * 60; break;
-        case 'maria': abs.duration = 20 * 60; abs.cooldown = 30 * 60; break;
+        case 'maria': 
+          abs.duration = 20 * 60; 
+          abs.cooldown = 30 * 60; 
+          break;
         case 'rambo': 
           abs.active = true; abs.duration = 10 * 60; abs.cooldown = 45 * 60; 
           break;
@@ -629,8 +866,23 @@ function GameView({ difficulty, character, onGameOver, t }: { difficulty: Diffic
       if (answer === correctAnswer) {
         hit = true;
         enemy.currentProblemIndex++;
+        
+        // Achievement tracking
+        const isSpecialActive = gameStateRef.current.abilities.active;
+        if (!isSpecialActive) {
+          onAchievementProgress('novato');
+          if (difficulty === 'extreme') onAchievementProgress('hardcore');
+          if (difficulty === 'easy') onAchievementProgress('prodigo');
+        }
+        if (isSpecialActive && character.id === 'ph') {
+          onAchievementProgress('olho');
+        }
+        if (difficulty === 'extreme') {
+          onAchievementProgress('orgulho');
+        }
+
         if (enemy.currentProblemIndex >= enemy.problems.length) {
-          const multiplier = character.id === 'p3' ? 2 : 1;
+          const multiplier = character.id === 'salvador' ? 2 : 1;
           gameStateRef.current.score += (enemy.type === 'tank' ? 50 : enemy.type === 'fast' ? 30 : 10) * multiplier;
           setScore(gameStateRef.current.score);
           gameStateRef.current.enemies = gameStateRef.current.enemies.filter(e => e.id !== enemy.id);
@@ -741,6 +993,12 @@ function GameView({ difficulty, character, onGameOver, t }: { difficulty: Diffic
           if (dist < 30) {
             hit = true;
             enemy.currentProblemIndex++;
+            
+            // Achievement tracking for projectiles (Rambo special)
+            if (difficulty === 'extreme') {
+              onAchievementProgress('orgulho');
+            }
+
             if (enemy.currentProblemIndex >= enemy.problems.length) {
               gameStateRef.current.score += (enemy.type === 'tank' ? 50 : enemy.type === 'fast' ? 30 : 10);
               setScore(gameStateRef.current.score);
